@@ -34,7 +34,7 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.1.12297006"
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 build-tools;35.0.0 ndk;27.1.12297006"
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -62,21 +62,68 @@ jobs:
       - name: Build Go mobile engine (Android AAR)
         run: |
           chmod +x mobile/scripts/*.sh mobile/android/gradlew
-          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006" bash mobile/scripts/build-engine.sh --android-only
+          CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
+            ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006" \
+            bash mobile/scripts/build-engine.sh --android-only
 
-      - name: Build Android Debug APK
-        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006" bash mobile/scripts/build-android.sh --debug
+      - name: Build, 16KB-align, and sign Debug & Release APKs with shared key
+        run: |
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006" bash mobile/scripts/build-android.sh --debug
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006" bash mobile/scripts/build-android.sh --release --skip-sync
 
-      - name: Upload Android APK artifact
+          ZIPALIGN="$ANDROID_HOME/build-tools/35.0.0/zipalign"
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          KS="$(mktemp -u).jks"
+          KEY_PASS="$(openssl rand -hex 16)"
+
+          keytool -genkeypair -v \
+            -keystore "$KS" \
+            -storepass "$KEY_PASS" \
+            -keypass "$KEY_PASS" \
+            -alias godwit \
+            -keyalg RSA -keysize 2048 -validity 3650 \
+            -dname "CN=Godwit Mobile Build,O=Personal,C=US"
+
+          mkdir -p mobile/artifacts/android-upload
+          for KIND in debug release; do
+            SRC="mobile/artifacts/godwit-${KIND}.apk"
+            STRIPPED="$(mktemp -u).apk"
+            ALIGNED="$(mktemp -u).apk"
+            OUT="mobile/artifacts/android-upload/godwit-${KIND}-16kb.apk"
+            cp -f "$SRC" "$STRIPPED"
+            zip -q -d "$STRIPPED" "META-INF/*" || true
+            "$ZIPALIGN" -f -P 16 4 "$STRIPPED" "$ALIGNED"
+            "$APKSIGNER" sign \
+              --ks "$KS" \
+              --ks-key-alias godwit \
+              --ks-pass "pass:$KEY_PASS" \
+              --key-pass "pass:$KEY_PASS" \
+              --out "$OUT" \
+              "$ALIGNED"
+            "$ZIPALIGN" -c -P 16 4 "$OUT"
+            "$APKSIGNER" verify --print-certs "$OUT"
+            rm -f "$STRIPPED" "$ALIGNED"
+          done
+          rm -f "$KS"
+
+          # Verify ELF LOAD alignment inside lib/arm64-v8a/libgojni.so
+          TMPDIR="$(mktemp -d)"
+          unzip -q -o mobile/artifacts/android-upload/godwit-release-16kb.apk "lib/arm64-v8a/libgojni.so" -d "$TMPDIR"
+          readelf -l "$TMPDIR/lib/arm64-v8a/libgojni.so" | grep -E "LOAD|Align" | head -n 12
+          rm -rf "$TMPDIR"
+          ls -lh mobile/artifacts/android-upload
+
+      - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: godwit-android-debug-apk
-          path: mobile/artifacts/godwit-debug.apk
+          name: godwit-android-16kb-apks
+          path: mobile/artifacts/android-upload/*.apk
           if-no-files-found: error
           retention-days: 14
 
   ios:
     name: iOS (Simulator .app & Unsigned Device .ipa)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
