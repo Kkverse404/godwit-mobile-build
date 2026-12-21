@@ -54,6 +54,11 @@ jobs:
       - name: Ensure Unix line endings on scripts
         run: sed -i 's/\r$//' mobile/scripts/*.sh mobile/android/gradlew
 
+      - name: Generate i18n code
+        run: |
+          (cd web && bun install --frozen-lockfile)
+          go tool mygo generate
+
       - name: Build Go mobile engine (Android AAR)
         run: |
           chmod +x mobile/scripts/*.sh mobile/android/gradlew
@@ -98,6 +103,11 @@ jobs:
       - name: Install Capacitor dependencies
         working-directory: mobile/capacitor
         run: bun install
+
+      - name: Generate i18n code
+        run: |
+          (cd web && bun install --frozen-lockfile)
+          go tool mygo generate
 
       - name: Build Go mobile engine (iOS XCFramework)
         run: |
